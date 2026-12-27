@@ -31,9 +31,24 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-import aiohttp
-from aiohttp_retry import ExponentialRetry
-from shazamio import (
+
+def use_bundled_certificates() -> None:
+    """Point OpenSSL at certifi's root certificates unless the user chose their own.
+
+    python.org's Python and packaged apps have no usable roots by default, which
+    makes every Shazam and Spotify request fail with CERTIFICATE_VERIFY_FAILED.
+    """
+    if not os.environ.get("SSL_CERT_FILE"):
+        import certifi
+
+        os.environ["SSL_CERT_FILE"] = certifi.where()
+
+
+use_bundled_certificates()  # Before aiohttp, which loads its certificates on import.
+
+import aiohttp  # noqa: E402
+from aiohttp_retry import ExponentialRetry  # noqa: E402
+from shazamio import (  # noqa: E402
     BadResponseStatus,
     FailedDecodeJson,
     HTTPClient,
@@ -55,6 +70,13 @@ GAP_THRESHOLD = 2  # Consecutive empty slices before an "ID" row is logged.
 VERIFY_OFFSET_SECONDS = 30  # Where the double-check listens, after a new track is heard.
 VERIFY_MIN_STEP_SECONDS = 45  # Below this the regular slices already overlap enough.
 RETRY_OFFSET_SECONDS = 30  # On a miss, listen this far back, then this far forward.
+# The end-of-scan re-check listens around each doubtful track, between the spots
+# the scan and its double-checks already used.
+RECHECK_OFFSETS = (15, -15, 45, 75)
+RECHECK_PACE_SECONDS = 18.0  # Shazam settles at roughly one lookup per 15-20 s.
+RECHECK_WINDOW_SECONDS = 600  # Hearing a track this close to its entry confirms it.
+MAX_DROPPED_LOOKUPS = 2  # Lookups in a row that fail every retry before we stop asking.
+DROPPED_PAUSE_SECONDS = 60.0  # Breather after the first of those.
 
 JITTER_RANGE = (1.2, 1.8)
 MAX_RETRIES = 3
@@ -85,6 +107,10 @@ _SUBPROCESS_KWARGS: dict[str, Any] = (
 
 class MediaError(Exception):
     """ffmpeg/ffprobe could not read the source file."""
+
+
+class ShazamUnavailable(Exception):
+    """Shazam keeps refusing or can't be reached; carrying on would only annoy it."""
 
 
 class ScanCancelled(Exception):
@@ -132,7 +158,8 @@ def ensure_tool_path() -> None:
 
 
 def missing_tools() -> list[str]:
-    return [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
+    # ffprobe is optional: probe_duration can read the same facts from ffmpeg.
+    return [tool for tool in ("ffmpeg",) if shutil.which(tool) is None]
 
 
 def _tool(name: str) -> str:
@@ -219,6 +246,7 @@ class ScanConfig:
     gap_threshold: int = GAP_THRESHOLD
     verify: bool = True
     retry_misses: bool = True
+    recheck: bool = False  # After the scan, listen again around every doubtful track.
 
     def __post_init__(self) -> None:
         if not MIN_STEP_SECONDS <= self.step_seconds <= MAX_STEP_SECONDS:
@@ -245,6 +273,7 @@ class ProgressEvent:
 @dataclass(frozen=True)
 class TrackEvent:
     entry: TrackEntry
+    index: int | None = None  # Where it goes in the list; None means at the end.
 
 
 @dataclass(frozen=True)
@@ -431,6 +460,8 @@ class TracklistBuilder:
     def __init__(self, gap_threshold: int = GAP_THRESHOLD) -> None:
         self.gap_threshold = max(1, gap_threshold)
         self.entries: list[TrackEntry] = []
+        self.dropped: list[TrackEntry] = []  # One-off misfires; the re-check may restore them.
+        self._heard_once: list[TrackEntry] = []  # Heard by the re-check, not on the list.
         self._next_uid = 1
         self._miss_run = 0
         self._miss_run_start = 0.0
@@ -470,6 +501,7 @@ class TracklistBuilder:
                 before = self.entries[last - 1]
                 if TrackKey.of(before.artist, before.title).same_track(key):
                     misfire = self.entries.pop(last)
+                    self.dropped.append(misfire)
                     return [TrackRemovedEvent(misfire.uid), self._bump(last - 1)]
 
         new = replace(entry, uid=self._uid(), hits=1, verified=None)
@@ -507,6 +539,46 @@ class TracklistBuilder:
         self.entries[index] = replace(entry, verified=False)
         return [TrackUpdatedEvent(self.entries[index])]
 
+    def doubtful(self) -> list[TrackEntry]:
+        """Everything heard only once, including misfires that were dropped."""
+        once = [e for e in self.entries if not e.unidentified and e.hits < 2]
+        return sorted(once + self.dropped, key=lambda e: e.seconds)
+
+    def _insert(self, entry: TrackEntry) -> TrackEvent:
+        index = next((i for i, e in enumerate(self.entries) if e.seconds > entry.seconds),
+                     len(self.entries))
+        self.entries.insert(index, entry)
+        return TrackEvent(entry, index)
+
+    def recheck(self, heard: TrackEntry) -> list[ScanEvent]:
+        """Use one re-check match: confirm an entry, restore a dropped one, or add a
+        track the scan missed once it has been heard in two places."""
+        key = TrackKey.of(heard.artist, heard.title)
+
+        def matches(entry: TrackEntry) -> bool:
+            return (not entry.unidentified
+                    and TrackKey.of(entry.artist, entry.title).same_track(key))
+
+        def near(entry: TrackEntry) -> bool:
+            return abs(entry.seconds - heard.seconds) <= RECHECK_WINDOW_SECONDS
+
+        known = [i for i, e in enumerate(self.entries) if matches(e)]
+        close = [i for i in known if near(self.entries[i])]
+        if close:
+            index = min(close, key=lambda i: abs(self.entries[i].seconds - heard.seconds))
+            return [self._bump(index, verified=True)]
+        if known:
+            return []
+        for pool in (self.dropped, self._heard_once):
+            for entry in pool:
+                if matches(entry) and near(entry):
+                    pool.remove(entry)
+                    first = min(entry, heard, key=lambda e: e.seconds)
+                    return [self._insert(replace(first, uid=entry.uid or self._uid(),
+                                                 hits=2, verified=True))]
+        self._heard_once.append(heard)
+        return []
+
 
 # --------------------------------------------------------------------------- #
 # ffmpeg / ffprobe pipes
@@ -538,7 +610,30 @@ async def _run_pipe(cmd: list[str], timeout: float) -> tuple[int, bytes, bytes]:
     return proc.returncode or 0, stdout, stderr
 
 
+async def _probe_with_ffmpeg(filepath: str) -> float:
+    """Duration from ffmpeg's own banner, for installs that ship without ffprobe."""
+    try:
+        # Exits non-zero because there is no output file; the banner is what we want.
+        _, _, stderr = await _run_pipe([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-i", filepath],
+                                       FFPROBE_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError as exc:
+        raise MediaError("ffmpeg timed out reading the file.") from exc
+    text = stderr.decode(errors="replace")
+    if "Input #0" not in text:
+        lines = text.strip().splitlines()
+        raise MediaError(f"ffmpeg could not read the file: {lines[-1] if lines else 'unknown error'}")
+    if not re.search(r"^\s*Stream #.*: Audio:", text, re.MULTILINE):
+        raise MediaError("The file has no audio stream.")
+    found = re.search(r"^\s*Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", text, re.MULTILINE)
+    if not found:
+        raise MediaError("Could not determine the media duration.")
+    hours, minutes, seconds = found.groups()
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
 async def probe_duration(filepath: str) -> float:
+    if shutil.which("ffprobe") is None:
+        return await _probe_with_ffmpeg(filepath)
     cmd = [
         _tool("ffprobe"), "-v", "error",
         "-show_entries", "format=duration:stream=codec_type,duration",
@@ -640,6 +735,9 @@ class TracklistScanner:
         self.started = time.monotonic()
         self.failed_slices = 0
         self.cooldown = 0.0
+        self.recheck_stopped = False
+        self._dropped_run = 0  # Lookups given up on since the last one that worked.
+        self._listened: list[float] = []
 
     @property
     def entries(self) -> tuple[TrackEntry, ...]:
@@ -669,24 +767,36 @@ class TracklistScanner:
     async def _recognize(self, shazam: Shazam, audio: bytes, position: float) -> dict[str, Any] | None:
         """Shazam's answer, or None when the slice failed for good (not a miss)."""
         stamp = format_timestamp(position)
+        self._listened.append(position)
         for attempt in range(MAX_RETRIES + 1):
             self._check_cancel()
             try:
                 response = await asyncio.wait_for(shazam.recognize(audio), REQUEST_TIMEOUT_SECONDS)
                 self.cooldown = max(0.0, self.cooldown - COOLDOWN_DECAY_SECONDS)
+                self._dropped_run = 0
                 return response
             except SignatureError as exc:
                 log.warning("Fingerprint failed at %s: %s", stamp, exc)
                 self.emit(StatusEvent(f"Could not fingerprint {stamp}; skipping"))
                 return None
             except RETRYABLE_ERRORS as exc:
+                if _access_refused(exc):
+                    raise ShazamUnavailable(
+                        "Shazam refused access, so the scan stopped. Wait a few hours "
+                        "before trying again.") from exc
                 kind = "Network error"
                 if isinstance(exc, RateLimited):
                     kind = "Rate limited"
                     self.cooldown = min(MAX_COOLDOWN_SECONDS, max(2.0, self.cooldown * 2))
                 if attempt == MAX_RETRIES:
                     log.warning("Giving up on %s after %d retries: %r", stamp, MAX_RETRIES, exc)
-                    self.emit(StatusEvent(f"{kind} at {stamp}; skipped after {MAX_RETRIES} retries"))
+                    self.emit(StatusEvent(f"{kind} at {stamp}; skipped, pausing for a minute"))
+                    self._dropped_run += 1
+                    if self._dropped_run >= MAX_DROPPED_LOOKUPS:
+                        raise ShazamUnavailable(
+                            f"{kind} on {self._dropped_run} lookups in a row, so the scan stopped "
+                            "instead of asking again. Wait a while before retrying.") from exc
+                    await asyncio.sleep(DROPPED_PAUSE_SECONDS)
                     return None
                 delay = BACKOFF_BASE_SECONDS * (2 ** attempt) + random.uniform(0.0, 1.0)
                 log.info("%s at %s (%r); retry %d in %.1fs", kind, stamp, exc, attempt + 1, delay)
@@ -707,11 +817,11 @@ class TracklistScanner:
                 and (position >= RETRY_OFFSET_SECONDS
                      or position + RETRY_OFFSET_SECONDS + MIN_TAIL_SECONDS < duration))
 
-    async def _listen(self, shazam: Shazam, at: float) -> TrackEntry | None:
-        """One extra lookup at ``at``, rate-limit pause included."""
+    async def _listen(self, shazam: Shazam, at: float, pace: float = 0.0) -> TrackEntry | None:
+        """One extra lookup at ``at``, rate-limit pause (at least ``pace``) included."""
         audio, _ = await asyncio.gather(
             self._extract_or_none(at),
-            asyncio.sleep(random.uniform(*JITTER_RANGE) + self.cooldown),
+            asyncio.sleep(max(pace, random.uniform(*JITTER_RANGE) + self.cooldown)),
         )
         self._check_cancel()
         response = await self._recognize(shazam, audio, at) if audio else None
@@ -739,6 +849,38 @@ class TracklistScanner:
         # Silence or a blend proves nothing either way; only a match is evidence.
         if heard is not None:
             for event in self.builder.verify(entry.uid, heard):
+                self.emit(event)
+
+    async def _recheck(self, shazam: Shazam, duration: float) -> None:
+        """Listen around every track heard only once until it is heard again."""
+        targets = self.builder.doubtful()
+        queue_ = [(target, offset) for offset in RECHECK_OFFSETS for target in targets]
+        started = time.monotonic()
+
+        def settled(uid: int) -> bool:
+            return any(e.uid == uid and e.hits >= 2 for e in self.builder.entries)
+
+        for i, (target, offset) in enumerate(queue_):
+            self._check_cancel()
+            at = target.seconds + offset
+            if (settled(target.uid) or at < 0 or at + MIN_TAIL_SECONDS > duration
+                    or any(abs(at - spot) < self.config.slice_seconds for spot in self._listened)):
+                continue
+            left = sum(1 for t, _ in queue_[i:] if not settled(t.uid))
+            sure = sum(1 for t in targets if settled(t.uid))
+            self.emit(ProgressEvent(
+                i, len(queue_), at, duration, time.monotonic() - started,
+                left * (RECHECK_PACE_SECONDS + 2),
+                f"Re-checking {len(targets)} doubtful track{'s' if len(targets) != 1 else ''} at {format_timestamp(at)} "
+                f"({sure} confirmed)"))
+            heard = await self._listen(shazam, at, RECHECK_PACE_SECONDS)
+            if heard is None:
+                continue
+            events = self.builder.recheck(heard)
+            if not settled(target.uid) and offset == RECHECK_OFFSETS[0]:
+                # Another song just after the track supposedly began counts against it.
+                events = events + self.builder.verify(target.uid, heard)
+            for event in events:
                 self.emit(event)
 
     async def run(self) -> tuple[TrackEntry, ...]:
@@ -791,10 +933,23 @@ class TracklistScanner:
                         asyncio.sleep(random.uniform(*JITTER_RANGE) + self.cooldown),
                     )
                 self._progress(index + 1, total, position, duration, status)
+            if self.config.recheck:
+                try:
+                    await self._recheck(shazam, duration)
+                except ShazamUnavailable as exc:
+                    # The scan itself is done; keep it and just skip the rest of the re-check.
+                    log.warning("Re-check stopped: %s", exc)
+                    self.recheck_stopped = True
         finally:
             # Shazam only closes clients it built itself; this one is ours.
             await http_client.close()
         return self.entries
+
+
+def _access_refused(exc: BaseException) -> bool:
+    """A real 401/403. RateLimited is always a 429, and its text holds random hex IDs."""
+    return (isinstance(exc, BadResponseStatus) and not isinstance(exc, RateLimited)
+            and bool(re.search(r"(answered |status=)40[13]\b", str(exc))))
 
 
 class ScanWorker(threading.Thread):
@@ -835,9 +990,11 @@ class ScanWorker(threading.Thread):
             message = f"Scan complete: {found} unique track{'s' if found != 1 else ''}"
             if self.scanner.failed_slices:
                 message += f" ({self.scanner.failed_slices} slices failed)"
+            if self.scanner.recheck_stopped:
+                message += "; Shazam got too busy to finish the re-check"
         except (asyncio.CancelledError, ScanCancelled):
             reason, message = "cancelled", "Scan stopped"
-        except MediaError as exc:
+        except (MediaError, ShazamUnavailable) as exc:
             reason, message = "error", str(exc)
         except Exception as exc:  # Surface anything else instead of dying silently.
             log.exception("Scan crashed")
@@ -878,6 +1035,8 @@ def _cli() -> int:
                         help="on a miss, don't try 30 s back and 30 s forward")
     parser.add_argument("--no-verify", action="store_true",
                         help="skip the double-check of each new track (faster, less reliable)")
+    parser.add_argument("--no-recheck", action="store_true",
+                        help="skip the re-check of doubtful tracks after the scan")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
@@ -902,7 +1061,8 @@ def _cli() -> int:
 
     events: queue.Queue[ScanEvent] = queue.Queue()
     worker = ScanWorker(ScanConfig(source, step_seconds=args.step, verify=not args.no_verify,
-                                       retry_misses=not args.no_retry), events)
+                                   retry_misses=not args.no_retry,
+                                   recheck=not args.no_recheck), events)
     worker.start()
     try:
         while True:

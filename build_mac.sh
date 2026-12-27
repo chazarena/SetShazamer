@@ -5,7 +5,8 @@
 #   ./build_mac.sh --no-install  build only (result in ./dist)
 #
 # Needs Python 3.11+ with Tk 8.6 (python.org installer, or `brew install
-# python@3.12 python-tk@3.12`). FFmpeg is found at runtime, not bundled.
+# python@3.12 python-tk@3.12`). A portable FFmpeg from the imageio-ffmpeg package is
+# bundled, so the app runs on Macs without Homebrew.
 set -euo pipefail
 
 APP_NAME="SetShazamer"
@@ -36,7 +37,9 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 find_python() {
   local candidate path
-  for candidate in python3.13 python3.12 python3.11 python3 \
+  # python.org builds run on older macOS versions; Homebrew ones only on the current one.
+  for candidate in /Library/Frameworks/Python.framework/Versions/3.1{3,2,1}/bin/python3 \
+      python3.13 python3.12 python3.11 python3 \
       /Library/Frameworks/Python.framework/Versions/Current/bin/python3; do
     path="$(command -v "$candidate" 2>/dev/null)" || continue
     if "$path" - <<'PY' >/dev/null 2>&1; then
@@ -64,6 +67,12 @@ mkdir -p "$BUILD_DIR"
 "$VENV/bin/python" -m pip install --quiet --upgrade pip
 "$VENV/bin/python" -m pip install --quiet -r "$ROOT/requirements.txt"
 
+# Homebrew's FFmpeg only runs on the macOS it was built for; this one is portable.
+FFMPEG="$("$VENV/bin/python" -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')"
+mkdir -p "$BUILD_DIR/ffmpeg"
+cp "$FFMPEG" "$BUILD_DIR/ffmpeg/ffmpeg"
+chmod +x "$BUILD_DIR/ffmpeg/ffmpeg"
+
 say "Running PyInstaller"
 rm -rf "$DIST" "$BUILD_DIR/pyinstaller"
 ICON_ARGS=()
@@ -79,6 +88,8 @@ ICON_ARGS=()
   --collect-submodules aiohttp \
   --collect-all yt_dlp_ejs \
   --hidden-import darkdetect \
+  --collect-data certifi \
+  --add-binary "$BUILD_DIR/ffmpeg/ffmpeg:bin" \
   --paths "$ROOT" \
   --distpath "$DIST" \
   --workpath "$BUILD_DIR/pyinstaller" \
@@ -98,7 +109,7 @@ pb "Add :CFBundleVersion string $VERSION"
 pb "Delete :NSHighResolutionCapable"
 pb "Add :NSHighResolutionCapable bool true"
 pb "Delete :LSMinimumSystemVersion"
-pb "Add :LSMinimumSystemVersion string 11.0"
+pb "Add :LSMinimumSystemVersion string 12.0"
 # Lets Finder offer SetShazamer under "Open With" for mixes.
 pb "Delete :CFBundleDocumentTypes"
 pb "Add :CFBundleDocumentTypes array"
@@ -141,7 +152,4 @@ rm -rf "$TARGET"
 ditto "$APP" "$TARGET"
 xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
 
-if ! command -v ffmpeg >/dev/null 2>&1; then
-  printf '\n\033[1;33mNote:\033[0m FFmpeg is not installed. SetShazamer needs it:  brew install ffmpeg\n'
-fi
 say "Done. Launch $APP_NAME from Launchpad, Spotlight or $TARGET_DIR."

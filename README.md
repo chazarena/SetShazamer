@@ -28,12 +28,15 @@ into one row per track, and gives you a clean tracklist:
   (A → B → A) is removed.
 - **Retries on a miss.** If a slice finds nothing, it tries 30 s earlier, then 30 s later,
   before moving on.
+- **Re-checks doubtful tracks.** After the scan it listens again around every track heard only
+  once, which confirms real ones and can pick up tracks the first pass missed.
 - **Confidence for every track.** See [How sure is each ID?](#how-sure-is-each-id) below.
 - **Optional ID rows.** Two or more unrecognised slices in a row show up as `ID - Unidentified`,
   which usually means an unreleased track or a long blend.
 - **Metadata:** artist, title, label, album, ISRC, plus Apple Music, Spotify and Shazam links.
 - **Spotify:** tick the tracks you want, then add them to an existing playlist or a new one.
-  Songs already in the playlist are skipped.
+  Songs already in the playlist are skipped. It looks for the same remix, and says so when
+  Spotify only has another version.
 - **Export:** copy to clipboard, `.txt` (YouTube / 1001Tracklists timestamp format) or `.csv`.
 - **Responsive:** the scan runs in the background with live progress, a time-remaining
   estimate and a Stop button that takes effect immediately.
@@ -64,10 +67,10 @@ The download only runs on Apple Silicon (M1 or later). On an Intel Mac, use Opti
 
 ### Option B: build it yourself (any Mac)
 
-You need Python 3.11+ with Tk, and FFmpeg:
+You need Python 3.11+ with Tk. The build bundles a portable FFmpeg:
 
 ```bash
-brew install ffmpeg python@3.12 python-tk@3.12
+brew install python@3.12 python-tk@3.12
 git clone https://github.com/chazarena/SetShazamer.git
 cd SetShazamer
 ./build_mac.sh
@@ -129,11 +132,17 @@ time. It's skipped at intervals under 45 s, where the regular slices already ove
 A track's confidence goes up whenever a later slice hears it again. The CSV export
 includes **Confidence** and **Times Heard** columns.
 
-**On a miss, retry 30s back / 30s forward** (on by default): when a slice finds nothing,
+**Retry misses 30s either side** (on by default): when a slice finds nothing,
 SetShazamer listens 30 s earlier. If that hears a new song, it's logged at that time.
 If it only hears the previous track still playing, it tries 30 s later. Only if both come up
 empty does it move on (and log an ID row after two misses in a row). Each miss costs up to two
 extra lookups. Like the double-check, it's skipped at intervals under 45 s.
+
+**Re-check doubtful tracks at the end** (on by default): once the scan is done, SetShazamer
+listens up to four more times (15 s after, 15 s before, 45 s and 75 s after) around each track
+heard only once, stopping as soon as it's confirmed. A different song 15 s in marks the track
+**Low**. A new song heard in two places is added. Lookups are spaced about 18 seconds apart,
+so 20 doubtful tracks can add up to about 25 minutes. The CLI has `--no-recheck`.
 
 Tips for fewer wrong IDs: use a shorter interval (60 s) for fast-mixing sets, and
 treat **Low** rows as "probably the track underneath a blend". A Low row is often right
@@ -154,8 +163,9 @@ gets rate-limited and speeds back up when lookups succeed. Rough guide:
 Times include the double-check and miss retries. Turning both off saves roughly a third
 or more, depending on how many slices miss.
 
-Now and then a slice still fails after 3 retries. It is skipped, and the status bar
-says how many were.
+Now and then a slice still fails after 3 retries. It is skipped after a one-minute pause, and
+the status bar says how many were. If the next lookup fails the same way, or Shazam refuses
+access, the scan stops and keeps the tracks found so far.
 
 ---
 
@@ -180,8 +190,8 @@ SetShazamer never sees your Spotify password.
    Approve access in the browser tab that opens.
 
 Then pick a playlist from the dropdown, or **+ New playlist…**, and click **Add Selected**.
-The **Spotify** column shows the result for each track: **✓ Added**, **Already there** or
-**Not found**.
+The **Spotify** column shows the result for each track: **✓ Added**, **✓ Other version**
+(right song, different remix or edit), **Already there** or **Not found**.
 
 Tracks are matched by ISRC (the industry ID for a recording) when Shazam provides one.
 Otherwise SetShazamer searches by title and artist and only accepts a close match.

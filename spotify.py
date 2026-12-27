@@ -20,6 +20,7 @@ import http.server
 import json
 import logging
 import os
+import re
 import secrets
 import sys
 import threading
@@ -28,12 +29,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from scanner import TrackEntry, artist_names, normalize_title
+from scanner import _BRACKETED, _FEAT_INLINE, TrackEntry, _clean, artist_names, normalize_title
 
 log = logging.getLogger("setshazamer.spotify")
 
@@ -78,6 +79,10 @@ class SpotifyError(Exception):
 
 class SpotifyAuthError(SpotifyError):
     """Not signed in, or the stored grant is no longer valid."""
+
+
+class SpotifyQuotaError(SpotifyError):
+    """The developer account's request quota is used up. Spotify says not to retry."""
 
 
 # --------------------------------------------------------------------------- #
@@ -157,6 +162,7 @@ class SpotifyTrack:
     name: str
     artists: str
     url: str
+    same_version: bool = True  # False: right song, but a different remix or edit.
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> "SpotifyTrack":
@@ -383,6 +389,10 @@ class SpotifyClient:
                     refreshed = True
                     self._access_token(force_refresh=True)
                     continue
+                error = _api_error(exc)  # reads the body, which can only be read once
+                if isinstance(error, SpotifyQuotaError):
+                    log.warning("Spotify quota used up on %s: %s", path, error)
+                    raise error from exc
                 if exc.code == 429 or exc.code >= 500:
                     if attempt + 1 < MAX_ATTEMPTS:
                         retry_after = exc.headers.get("Retry-After") if exc.headers else None
@@ -390,7 +400,7 @@ class SpotifyClient:
                         log.info("Spotify %s on %s; retrying in %.0fs", exc.code, path, delay)
                         time.sleep(min(delay, 30))
                         continue
-                raise _api_error(exc) from exc
+                raise error from exc
             except (urllib.error.URLError, TimeoutError) as exc:
                 if attempt + 1 < MAX_ATTEMPTS:
                     time.sleep(2 ** attempt)
@@ -459,7 +469,11 @@ class SpotifyClient:
         return [SpotifyTrack.from_api(t) for t in (data.get("tracks") or {}).get("items") or [] if t]
 
     def find_track(self, entry: TrackEntry) -> SpotifyTrack | None:
-        """Best Spotify match for a Shazam result: ISRC, then fielded search, then free text."""
+        """Best Spotify match for a Shazam result: ISRC, then fielded search, then free text.
+
+        The same remix always beats a closer-looking title. If Spotify only has another
+        version of the song, that is returned with ``same_version`` False.
+        """
         if entry.spotify_uri.startswith("spotify:track:"):
             return SpotifyTrack(entry.spotify_uri, entry.title, entry.artist, "")
 
@@ -469,7 +483,9 @@ class SpotifyClient:
                 return hits[0]
 
         primary = _primary_artist(entry.artist)
-        queries = [
+        version = version_name(entry.title)
+        queries = [f"{primary} {normalize_title(entry.title)} {' '.join(version)}"] if version else []
+        queries += [
             f'track:"{_quote_safe(entry.title)}" artist:"{_quote_safe(primary)}"',
             f"{primary} {normalize_title(entry.title)}",
         ]
@@ -477,17 +493,17 @@ class SpotifyClient:
         if shazam_query:
             queries.append(shazam_query)
 
-        best: tuple[float, SpotifyTrack] | None = None
+        best: tuple[bool, float, SpotifyTrack] | None = None
         for query in queries:
             for track in self.search_tracks(query):
                 score = match_score(entry, track)
-                if best is None or score > best[0]:
-                    best = (score, track)
-            if best and best[0] >= 0.95:
+                same = same_version(entry.title, track.name)
+                if score >= 0.75 and (best is None or (same, score) > best[:2]):
+                    best = (same, score, track)
+            # Remixes list the remixer as an extra artist, so they rarely reach 0.95.
+            if best and best[0] and best[1] >= (0.85 if version else 0.95):
                 break
-        if best and best[0] >= 0.75:
-            return best[1]
-        return None
+        return replace(best[2], same_version=best[0]) if best else None
 
 
 # --------------------------------------------------------------------------- #
@@ -516,6 +532,47 @@ def _clean_full(title: str) -> str:
                                    .replace("[", " ").replace("]", " ")).split())
 
 
+# Words that say "this is a version" and words among them that don't tell versions apart.
+_VERSION_MARKERS = frozenset(
+    "remix mix edit rework dub flip bootleg vip version remaster remastered instrumental "
+    "acoustic live acapella accapella mashup refix reprise".split())
+_PLAIN_VERSION = frozenset(
+    "remix mix edit rework flip bootleg version remaster remastered refix original extended "
+    "radio club mixed album single full length long short and the".split())
+_VERSION_DASH = re.compile(r"\s+[-\u2013\u2014]\s+(.*)$")
+
+
+def version_name(title: str) -> tuple[str, ...]:
+    """What sets this version apart: "Weak (Marco Lys Remix)" -> ("marco", "lys").
+
+    Empty for the song itself, including "Original Mix", "Extended" and "Radio Edit".
+    """
+    parts = _BRACKETED.findall(title)
+    dash = _VERSION_DASH.search(_BRACKETED.sub(" ", title))
+    if dash:
+        parts += re.split(r"\s+[-\u2013\u2014]\s+", dash.group(1))
+    words: list[str] = []
+    for part in parts:
+        cleaned = _clean(_FEAT_INLINE.sub("", part.replace("\u00f8", "o").replace("\u00d8", "O"))).split()
+        markers = _VERSION_MARKERS & set(cleaned)
+        if markers == {"live"} and cleaned[0] != "live":
+            continue  # "(You Got To Live)" is part of the title.
+        if markers and cleaned[0] not in ("feat", "ft", "featuring"):
+            named = [w for w in cleaned if w not in _PLAIN_VERSION and w != "s" and not w.isdigit()]
+            if not named and "remix" in cleaned:
+                named = ["remix"]
+            words += [w for w in named if w not in words]
+    return tuple(words)
+
+
+def same_version(wanted: str, found: str) -> bool:
+    mine, theirs = set(version_name(wanted)), set(version_name(found))
+    if not mine or not theirs:
+        return mine == theirs
+    return (mine <= theirs or theirs <= mine
+            or SequenceMatcher(None, " ".join(sorted(mine)), " ".join(sorted(theirs))).ratio() >= 0.85)
+
+
 def match_score(entry: TrackEntry, track: SpotifyTrack) -> float:
     """0..1. Title similarity dominates; artist overlap is required to score high."""
     base_a, base_b = normalize_title(entry.title), normalize_title(track.name)
@@ -526,13 +583,17 @@ def match_score(entry: TrackEntry, track: SpotifyTrack) -> float:
     mine, theirs = artist_names(entry.artist), artist_names(track.artists)
     if mine and theirs:
         overlap = len(mine & theirs) / len(mine | theirs)
+        if mine <= theirs:
+            overlap = max(overlap, 0.8)  # Spotify also lists remixers and guests.
         artist = max(overlap, SequenceMatcher(None, " ".join(sorted(mine)),
                                               " ".join(sorted(theirs))).ratio())
         if not mine & theirs:
             artist *= 0.8
     else:
         artist = 0.5
-    return 0.5 * title + 0.15 * full + 0.35 * artist
+    score = 0.5 * title + 0.15 * full + 0.35 * artist
+    # "- Mixed" tracks are cuts from a DJ-mix album; prefer the proper release.
+    return score - 0.05 if re.search(r"[-(\[]\s*mixed\b", track.name, re.IGNORECASE) else score
 
 
 def _read_error(exc: urllib.error.HTTPError) -> dict[str, Any]:
@@ -556,4 +617,16 @@ def _api_error(exc: urllib.error.HTTPError) -> SpotifyError:
             "Premium and your account must be listed under User Management in the dashboard.",
             403,
         )
+    if exc.code == 429 and isinstance(error, dict) and error.get("reason") == "QUOTA_EXCEEDED":
+        retry_after = (exc.headers.get("Retry-After") if exc.headers else None) or ""
+        wait = _format_wait(int(retry_after)) if retry_after.isdigit() else "later"
+        return SpotifyQuotaError(
+            f"Spotify's request quota for your developer account is used up. Try again {wait}.", 429)
     return SpotifyError(f"Spotify error {exc.code}: {message}", exc.code)
+
+
+def _format_wait(seconds: int) -> str:
+    minutes = max(1, -(-seconds // 60))
+    if minutes < 60:
+        return f"in {minutes} min"
+    return f"in {minutes // 60} h {minutes % 60} min"
